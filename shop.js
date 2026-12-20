@@ -32,7 +32,7 @@ function applyShopEvent(db,e) {
   db.log.unshift({at:e.at,who:e.who,what:e.what})
   if(db.log.length>80) db.log.pop()
 }
-function runShop(db,q,actor,now,uuid) {
+function runShop(db,q,actor,now,uuid,simulation=false) {
   function check(ok,msg){if(!ok) throw new Error(msg)}
   function text(v,n=80){return String(v||'').trim().slice(0,n)}
   const admin=['owner','staff'].includes(actor.role), customer=actor.role==='customer' && actor.id
@@ -68,6 +68,7 @@ function runShop(db,q,actor,now,uuid) {
     check(validDate(date)&&[6,0].includes(new Date(date).getUTCDay())&&date>=now.slice(0,10),'เลือกวันเสาร์หรืออาทิตย์ที่ยังไม่ผ่าน')
     check(validTime(q.start)&&validTime(q.end)&&q.start<q.end&&[q.start,q.end].every(t=>/:(00|30)$/.test(t)),'ตรวจเวลารับทุกครึ่งชั่วโมง')
     check(stamp(q.from)&&stamp(q.until)&&q.from<q.until&&q.until<=date+'T'+q.end,'ตรวจวันเวลาเปิดและปิดจอง')
+    check(!q.open||shopSlots(q,q.from>now?q.from:now).length&&now<q.until,'ไม่มีรอบรับหลังเวลาเปิดจอง กรุณาตรวจช่วงเวลาจองและเวลารับ')
     check(Array.isArray(q.lines)&&q.lines.length<=100,'ตรวจรายการ')
     const lines=q.lines.map(({id,total,quota},i)=>{
       const m=dish(id)
@@ -92,11 +93,12 @@ function runShop(db,q,actor,now,uuid) {
       check(shopSlots(day,now).includes(q.time),'กรุณาเลือกเวลารับใหม่')
       check(text(q.name)&&/^0\d{8,9}$/.test(text(q.phone,20)),'ตรวจชื่อและเบอร์ติดต่อ 9–10 หลัก')
       check(Array.isArray(q.items)&&q.items.length&&q.items.length<=100,'ไม่มีรายการอาหาร')
-      const items=q.items.map(({id,price,name,qty},i)=>{
+      const items=q.items.map(({id,price,name,qty,unit},i)=>{
         check(q.items.findIndex(l=>l.id===id)===i,'รายการซ้ำ')
         check(Number.isInteger(qty)&&qty>0&&qty<=99,'จำนวนไม่ถูกต้อง')
         const l=day.lines.find(x=>x.id===id), m=dish(id)
         check(l&&m&&m.active&&m.price===price&&m.name===name,'เมนูหรือราคาเปลี่ยน โปรดตรวจอีกครั้ง')
+        check(unit===m.unit,'หน่วยขายเปลี่ยน โปรดโหลดเมนูใหม่ก่อนยืนยัน')
         check(l.quota-shopUsed(db,date,id)>=qty,m.name+' เหลือไม่พอ โปรดโหลดใหม่')
         return {id,price,name,qty,unit:m.unit}
       })
@@ -111,17 +113,24 @@ function runShop(db,q,actor,now,uuid) {
     const allowed={booked:['ready','cancel','missed'],ready:['done','cancel','missed']}
     check((allowed[o.status]||[]).includes(q.status)&&q.expectedStatus===o.status,'สถานะเปลี่ยนแล้ว โปรดโหลดใหม่')
     check(q.status!=='missed'||now>=o.date+'T'+o.time,'ยังไม่ถึงเวลานัดรับ')
+    check(simulation||!['ready','done'].includes(q.status)||now.slice(0,10)>=o.date,'ยังไม่ถึงวันรับอาหาร')
     ticket={...o,status:q.status,updated:now}
     save('orders',ticket,o.id+' '+({ready:'พร้อมรับ',done:'รับแล้ว',cancel:'ยกเลิก',missed:'ไม่มารับ'})[q.status])
   }else check(action==='view','โปรดโหลดเว็บเวอร์ชันใหม่')
   let data
   if(admin) data={...db,days:db.days.map(summary),role:actor.role,now}
   else {
-    const days=db.settings.paused?[]:db.days.filter(d=>shopOpen(d,now)).map(d=>({
-      date:d.date,slots:shopSlots(d,now),until:d.until,lines:summary(d).lines.filter(l=>dish(l.id).active).map(l=>({id:l.id,left:l.left}))
+    const active=db.catalog.filter(m=>m.active&&!m.archived)
+    const ids=new Set(active.map(m=>m.id))
+    const offered=l=>ids.has(l.id)&&l.quota>0
+    const plans=db.settings.paused?[]:db.days.filter(d=>d.open&&d.lines.some(offered))
+    const days=plans.filter(d=>shopOpen(d,now)).map(d=>({
+      date:d.date,slots:shopSlots(d,now),until:d.until,lines:summary(d).lines.filter(offered).map(l=>({id:l.id,left:l.left}))
     })).sort((a,b)=>a.date.localeCompare(b.date))
-    const catalog=db.catalog.filter(m=>days.some(d=>d.lines.some(l=>l.id===m.id)))
-    data={settings:db.settings,days,catalog,now,orders:customer?db.orders.filter(o=>o.uid===actor.id):[]}
+    const nextOpen=plans.filter(d=>d.from>now&&shopOpen(d,d.from)).map(d=>d.from).sort()[0]||''
+    const catalog=active.filter(m=>days.some(d=>d.lines.some(l=>l.id===m.id)))
+    const preview=active.filter(m=>!catalog.includes(m))
+    data={settings:db.settings,days,catalog,preview,nextOpen,now,orders:customer?db.orders.filter(o=>o.uid===actor.id):[]}
   }
   return {event,ticket,data}
 }

@@ -46,6 +46,9 @@ function art(m){
 app.addEventListener('error',e=>{if(e.target.tagName==='IMG')e.target.hidden=true},true)
 let data, role=admin?(demo?'owner':''):'customer',pin='',profile=null,busy=false
 let page=admin?'home':'menu', date='', cart={}, edit='',filter='',category='',query='',draft=null,weekOffset=0,copyFrom='',latest=''
+let pendingCart=null
+const cartState=()=>JSON.stringify([date,cart,draft])
+function resetBasket(){cart={};draft=null;pendingCart=null}
 const dish=id=>data.catalog.find(m=>m.id===id)
 const day=()=>data.days.find(d=>d.date===date)
 const orders=()=>data.orders.filter(o=>o.date===date).sort((a,b)=>a.time.localeCompare(b.time))
@@ -77,18 +80,42 @@ async function send(q={action:'view'},after){
   if(busy)return
   busy=true;app.inert=true;document.body.classList.add('busy')
   try{
-    const out=await api({...q,rev:data?.rev})
+    let out,guestFallback=false
+    try{out=await api({...q,rev:data?.rev})}
+    catch(err){
+      if(admin||demo||data||!profile||q.action!=='view')throw err
+      profile=null;guestFallback=true
+      out=await api({action:'view'})
+    }
+    const previous=data
     data=out.data
     if(admin&&!date)date=data.days.filter(d=>d.date>=data.now.slice(0,10)).sort((a,b)=>a.date.localeCompare(b.date))[0]?.date||saturday()
-    if(!admin&&!day()){date=data.days[0]?.date||'';cart={};if(page==='cart')page='menu'}
+    let adjusted=false
+    if(!admin&&!day()){date=data.days[0]?.date||'';resetBasket();if(page==='cart')page='menu'}
     if(!admin&&q.action==='view'){
-      const pending=JSON.parse(localStorage.getItem('pendingReceipt')||'null')
+      let pending
+      try{pending=JSON.parse(localStorage.getItem('pendingReceipt')||'null')}catch(_){}
       const found=pending&&data.orders.find(o=>o.key===pending.key)
-      if(found){latest=found.id;page='history';localStorage.removeItem('pendingReceipt')}
+      if(found){
+        if(pendingCart?.key===found.key&&pendingCart.state===cartState())resetBasket()
+        latest=found.id;page='history';localStorage.removeItem('pendingReceipt')
+      }
+    }
+    if(!admin&&day()&&q.action!=='book'){
+      for(const id of Object.keys(cart)){
+        const line=day().lines.find(l=>l.id===id), old=previous?.catalog.find(m=>m.id===id), next=dish(id)
+        if(!line||!next||!old||['price','name','unit'].some(k=>old[k]!==next[k])||cart[id]>line.left){
+          delete cart[id];adjusted=true
+        }
+      }
+      if(adjusted&&!cartItems().length)draft=null
     }
     if(after)after(out)
     render()
-    if(out.notified===false)notice('บันทึกแล้ว แต่ส่งข้อความ LINE ไม่สำเร็จ',true)
+    if(guestFallback)notice('ดูเมนูได้ แต่ตรวจสอบบัญชีไม่ได้ กรุณาเปิดจาก LINE อีกครั้งเพื่อจอง',true)
+    else if(adjusted)notice('เมนูหรือจำนวนเปลี่ยน จึงนำรายการที่ใช้ไม่ได้ออก กรุณาตรวจตะกร้าอีกครั้ง',true)
+    else if(out.notified===false)notice('บันทึกแล้ว แต่ส่งข้อความ LINE ไม่สำเร็จ',true)
+    else if(q.action==='book'&&out.ticket.status!=='booked')notice('พบใบเดิม · '+statuses[out.ticket.status])
     else if(q.action!=='view')notice(q.action==='book'?'จองสำเร็จ · '+out.ticket.id:'บันทึกเรียบร้อย')
   }catch(err){
     if(!data)admin?login():app.innerHTML=`<div class="login"><section class="panel stack">${brand()}<p>โหลดเมนูไม่ได้ในขณะนี้</p>${btn('reload','ลองอีกครั้ง')}</section></div>`
@@ -130,8 +157,9 @@ function prep(rows){
 }
 function dashboard(){
   const rows=orders(), pending=rows.filter(o=>['ready','booked'].includes(o.status))
-  const live=day()&&!data.settings.paused&&shopOpen(day(),data.now)
-  return `<div class="hero"><div><small>รอบรับอาหาร · ${thai(date)}</small><h2>${live?'กำลังเปิดรับจอง':day()?'ยังไม่เปิดรับจอง':'ยังไม่ได้จัดเมนูวันนี้'}</h2>
+  const d=day(), lines=d?.lines.filter(l=>l.quota>0&&dish(l.id)?.active)||[]
+  const state=data.settings.paused?'ปิดรับจองทั้งร้าน':!d?'ยังไม่ได้จัดเมนูวันนี้':!lines.length?'ไม่มีเมนูเปิดจอง':!shopOpen(d,data.now)?'ยังไม่เปิดรับจอง':lines.some(l=>l.left>0)?'กำลังเปิดรับจอง':'จองเต็มแล้ว'
+  return `<div class="hero"><div><small>รอบรับอาหาร · ${thai(date)}</small><h2>${state}</h2>
     ${btn('page:week','จัดเมนูประจำวัน '+icon('arrow'),'white')}</div>${art({name:'ข้าวไข่ดาว'})}</div>
     ${metrics(rows)}<div class="columns"><section class="panel"><div class="row"><h2>คิวรับอาหาร</h2>${btn('page:orders','ดูทั้งหมด '+icon('arrow'),'ghost')}</div>
     ${pending.slice(0,6).map(o=>`<button class="queue" data-act="find:${esc(o.id)}"><b>${o.time}</b><span>${esc(o.name)}<small>${esc(o.id)} · ${money(o.total)}</small></span>${tag(o.status)}</button>`).join('')||blank('ไม่มีคิวค้างในวันนี้')}</section>${prep(rows)}</div>`
@@ -148,6 +176,7 @@ function catalog(){
     <div class="row">${submit('บันทึกเมนู') }${btn('page:menu','ย้อนกลับ') }${m.id?btn('archive','ลบเมนู','danger'):''}</div></form>`
   const list=data.catalog.filter(m=>!m.archived)
   return `<div class="row"><h2>อาหารทั้งหมด · ${list.length}</h2>${btn('edit:new','＋ เพิ่มเมนู','primary')}</div>
+    <section class="panel stack"><b>รายการ “พร้อมขาย” จะแสดงใน LINE พร้อมราคา</b><p>ให้ลูกค้าจองได้โดยเลือกวัน ติ๊กเมนู ใส่จำนวนเปิดจอง และเปิดรอบในเมนูประจำสัปดาห์</p>${btn('page:week','จัดรอบเสาร์–อาทิตย์ '+icon('arrow'),'soft')}</section>
     <section class="panel">${list.map(m=>`<div class="foodline">${art(m)}<div><b>${esc(m.name)}</b><small>${esc(m.category)} · ${money(m.price)} / ${esc(m.unit)}</small></div>
       ${btn('toggle:'+m.id,m.active?'พร้อมขาย':'ปิดขาย',m.active?'soft':'') }${btn('edit:'+m.id,'แก้ไข')}</div>`).join('')||blank('เริ่มจากการเพิ่มเมนูแรก')}</section>`
 }
@@ -163,7 +192,7 @@ function weekly(){
       <div class="row"><h2>รอบรับอาหาร</h2>${check('เปิดจองวันนี้','open',d?.open)}</div>
       <div class="pair">${input('เปิดจองตั้งแต่','from',d?.from||from,'datetime-local','required') }${input('ปิดจอง','until',d?.until||date+'T11:30','datetime-local','required')}</div>
       <div class="pair">${input('เริ่มรับอาหาร','start',src?.start||'07:00','time','step="1800" required') }${input('สิ้นสุดรอบสุดท้าย','end',src?.end||'12:00','time','step="1800" required')}</div>
-      <p>นัดรับทุก 30 นาที · โควตาออนไลน์แยกจากส่วนขายหน้าร้าน</p></section>
+      <p>นัดรับทุก 30 นาที · ตั้งเวลาเปิดจองก่อนรอบสุดท้าย ติ๊กเมนูและใส่จำนวนเปิดจองมากกว่า 0 จึงจะจองได้</p></section>
       <section class="panel"><h2>เลือกอาหารสำหรับรอบนี้</h2>
       ${data.catalog.filter(m=>!m.archived).map(m=>{
         const l=src?.lines.find(x=>x.id===m.id), n=shopUsed(data,date,m.id)
@@ -175,14 +204,15 @@ function weekly(){
 
 function receipt(o){
   const active=['booked','ready'].includes(o.status)
+  const early=!demo&&o.date>data.now.slice(0,10)
   const action=(s,label,cls='')=>btn('status:'+s+':'+o.id,label,cls)
   return `<article class="panel receipt">
     <div class="row"><b>${esc(o.id)}</b>${tag(o.status)}</div>
     <h2>${o.time} น. · ${esc(o.name)}</h2><small>${thai(o.date)} · ${esc(o.phone)}</small>
-    ${o.items.map(i=>`<div class="line"><span>${i.qty} × ${esc(i.name)}</span><b>${money(i.price*i.qty)}</b></div>`).join('')}
+    ${o.items.map(i=>`<div class="line"><span>${esc(i.name)} · ${i.qty} ${esc(i.unit)}</span><b>${money(i.price*i.qty)}</b></div>`).join('')}
     ${o.note?`<p class="warn">${esc(o.note)}</p>`:''}
     <div class="row sum"><span>รวม · ชำระที่ร้าน</span><b>${money(o.total)}</b></div>
-    <div class="row">${admin&&active?(o.status==='booked'?action('ready','จัดแล้ว · พร้อมรับ','primary'):action('done','ยืนยันรับอาหารแล้ว','primary')):''}
+    <div class="row">${admin&&active?(early?'<small>จัดและส่งมอบได้เมื่อถึงวันรับ</small>':o.status==='booked'?action('ready','จัดแล้ว · พร้อมรับ','primary'):action('done','ยืนยันรับอาหารแล้ว','primary')):''}
     ${active&&(admin||o.status==='booked'&&o.date+'T'+o.time>data.now)?action('cancel','ยกเลิกการจอง','danger'):''}
     ${admin&&active&&o.date+'T'+o.time<=data.now?action('missed','ไม่มารับ'):''}</div>
   </article>`
@@ -242,11 +272,24 @@ function customer(){
 }
 function historyView(){
   if(!profile)return blank('เปิดผ่าน LINE เพื่อดูรายการจองของคุณ')
-  return `${latest?`<div class="success"><small>แจ้งเลขนี้ตอนรับอาหาร</small><h1>${esc(latest)}</h1></div>`:''}
+  const pickup=data.orders.some(o=>o.id===latest&&['booked','ready'].includes(o.status))
+  return `${pickup?`<div class="success"><small>แจ้งเลขนี้ตอนรับอาหาร</small><h1>${esc(latest)}</h1></div>`:''}
   <div class="stack">${[...data.orders].reverse().map(receipt).join('')||blank('ยังไม่มีรายการจอง')}</div>`
 }
+function menuPreview(){
+  const onDay=new Set(day()?.lines.map(l=>l.id))
+  const list=[...data.catalog,...(data.preview||[])].filter(m=>!onDay.has(m.id))
+    .sort((a,b)=>Number(!!b.featured)-Number(!!a.featured))
+  if(!list.length)return ''
+  return `<section class="stack"><div><h2>${day()?'เมนูอื่นของร้าน':'เมนูของร้าน'} · ${list.length} รายการ</h2>
+    <p>${day()?'รายการเหล่านี้ไม่ได้เปิดจองในวันที่เลือก':'ดูราคาได้ก่อน เมนูที่จองได้ขึ้นอยู่กับวันรับอาหาร'}</p></div>
+    <div class="products">${list.map(m=>`<article class="product">${art(m)}<div>
+    ${m.featured?'<small class="hot">★ เมนูแนะนำ</small>':''}<h3>${esc(m.name)}</h3>
+    ${m.desc?`<small>${esc(m.desc)}</small>`:''}<strong>${money(m.price)}</strong> / ${esc(m.unit)}
+    </div></article>`).join('')}</div></section>`
+}
 function storefront(){
-  if(!day())return `<section class="hero"><div><small>รับหน้าร้าน · เสาร์และอาทิตย์</small><h2>ยังไม่เปิดรับจอง</h2><p>รอพบเมนูรอบถัดไปได้ที่ LINE ของร้าน</p></div>${art({name:'ไข่ดาว'})}</section>`
+  if(!day())return `<section class="hero"><div><small>รับหน้าร้าน · เสาร์และอาทิตย์</small><h2>${data.settings.paused?'ปิดรับจองชั่วคราว':'ยังไม่เปิดรับจอง'}</h2><p>${data.nextOpen?'เปิดจอง '+stamp(data.nextOpen)+' น.':'ติดตามรอบถัดไปได้ที่ LINE ของร้าน'}</p></div>${art({name:'ไข่ดาว'})}</section>${menuPreview()}`
   const list=day().lines.map(l=>({...dish(l.id),left:l.left})).sort((a,b)=>Number(!!b.featured)-Number(!!a.featured))
   const cats=[...new Set(list.map(x=>x.category))]
   if(!cats.includes(category))category=''
@@ -258,14 +301,15 @@ function storefront(){
     ${m.featured?'<small class="hot">★ เมนูแนะนำ</small>':''}<h3>${esc(m.name)}</h3>
     ${m.desc?`<small>${esc(m.desc)}</small>`:''}<strong>${money(m.price)}</strong> / ${esc(m.unit)}
     <div class="row"><small>${m.left?'เหลือ '+m.left+' '+esc(m.unit):'จองเต็มแล้ว'}</small>
-    <div class="stepper">${btn('minus:'+m.id,'−','',`aria-label="ลด ${esc(m.name)}" ${cart[m.id]?'':'disabled'}`)}
-    <b>${cart[m.id]||0}</b>${btn('plus:'+m.id,'+','',`aria-label="เพิ่ม ${esc(m.name)}" ${(cart[m.id]||0)>=Math.min(99,m.left)?'disabled':''}`)}</div></div></div></article>`).join('')||blank('ไม่มีอาหารพร้อมขาย')}</div>
+    ${profile?`<div class="stepper">${btn('minus:'+m.id,'−','',`aria-label="ลด ${esc(m.name)}" ${cart[m.id]?'':'disabled'}`)}
+     <b>${cart[m.id]||0}</b>${btn('plus:'+m.id,'+','',`aria-label="เพิ่ม ${esc(m.name)}" ${(cart[m.id]||0)>=Math.min(99,m.left)?'disabled':''}`)}</div>`:''}</div></div></article>`).join('')||blank('ไม่มีอาหารพร้อมขาย')}</div>
+    ${category?'':menuPreview()}
     <div class="cartbar">${profile?btn('page:cart',icon('bag')+' ตรวจตะกร้า · '+amount(),'primary',cartItems().length?'':'disabled'):'<p>เปิดผ่าน LINE เพื่อจองอาหาร</p>'}</div>`
 }
 function checkout(){
   if(!day()||!cartItems().length)return storefront()
   return `<form id="checkout" class="panel stack"><h2>ตรวจสอบการจอง</h2><b>${thai(date)}</b>
-  ${cartItems().map(m=>`<div class="line"><span>${m.qty} × ${esc(m.name)}</span><b>${money(m.price*m.qty)}</b></div>`).join('')}
+  ${cartItems().map(m=>`<div class="line"><span>${esc(m.name)} · ${m.qty} ${esc(m.unit)}</span><b>${money(m.price*m.qty)}</b></div>`).join('')}
   <div class="row"><b>รวม ${amount()}</b>${btn('page:menu','แก้ไขตะกร้า')}</div>
   <label>เวลารับอาหาร<select name="time" required><option value="">เลือกเวลา</option>${day().slots.map(t=>opt(t,t+' น.',draft?.time)).join('')}</select></label>
   ${input('ชื่อผู้รับ','name',draft?.name??profile.displayName,'text','required maxlength="80"')}
@@ -285,7 +329,7 @@ function exportCsv(){
 }
 function selectDate(d){
   if(d!==date&&Object.values(cart).some(Boolean)&&!confirm('การเปลี่ยนวันจะล้างอาหารในตะกร้า เปลี่ยนวันหรือไม่?'))return
-  if(d!==date){cart={};draft=null}
+  if(d!==date)resetBasket()
   date=d;copyFrom='';filter=query=category=''
   render()
 }
@@ -300,8 +344,8 @@ app.onclick=async e=>{
   if(!target||busy)return
   const [action,a,b]=target.dataset.act.split(':')
   if(action==='reload'){
-    if(!data){location.reload();return}
-    await send({action:'view'},()=>{cart={};draft=null;copyFrom=edit='';if(page==='cart')page='menu'})
+    if(!data||(!admin&&!profile)){location.reload();return}
+    await send({action:'view'},()=>{resetBasket();copyFrom=edit='';if(page==='cart')page='menu'})
     return
   }
   if(action==='logout'){role=pin='';data=null;page='home';date=edit=query=filter=copyFrom='';login();return}
@@ -353,13 +397,15 @@ app.onsubmit=async e=>{
     await send({action:'day',date,lines,start:v.start,end:v.end,from:v.from,until:v.until,open:!!v.open},()=>copyFrom='')
   }
   if(f.id==='checkout'){
+    if(!profile||!day()||!cartItems().length)return
     draft=v
-    const payload={action:'book',...v,date,items:cartItems().map(({id,qty,price,name})=>({id,qty,price,name}))}
+    const payload={action:'book',...v,date,items:cartItems().map(({id,qty,price,name,unit})=>({id,qty,price,name,unit}))}
     let requestKey
     try{requestKey=await bookingKey(profile.userId||'demo',payload)}
     catch(_){notice('เบราว์เซอร์ไม่พร้อมเก็บเลขจอง กรุณาเปิดผ่าน LINE อีกครั้ง',true);return}
+    pendingCart={key:requestKey,state:cartState()}
     await send({...payload,key:requestKey},out=>{
-      cart={};draft=null;localStorage.removeItem('pendingReceipt');latest=out.ticket.id;page='history';scrollTo(0,0)
+      resetBasket();localStorage.removeItem('pendingReceipt');latest=out.ticket.id;page='history';scrollTo(0,0)
     })
   }
 }
@@ -375,5 +421,8 @@ async function start(){
     }catch(_){profile=null}
   }
   await send()
+  if(!admin)document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden&&page!=='cart'&&!busy&&data)send()
+  })
 }
 start().catch(()=>notice('เริ่มระบบไม่ได้ โปรดโหลดหน้าใหม่',true))
